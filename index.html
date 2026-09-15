@@ -26,91 +26,104 @@
   canvas {
     display: block;
     cursor: crosshair;
-    image-rendering: pixelated;
     touch-action: none;
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;
   }
-  /* Orientation hint overlay */
-  #orientHint {
-    display: none;
-    position: fixed;
-    inset: 0;
-    z-index: 9999;
-    background: rgba(0,0,0,0.92);
-    color: #00ff88;
-    font-family: 'Orbitron', 'Courier New', monospace;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    gap: 20px;
-    text-align: center;
-    padding: 20px;
-  }
-  #orientHint .rotate-icon { font-size: 64px; animation: rotateHint 2s ease-in-out infinite; }
-  #orientHint .hint-text { font-size: 20px; }
-  #orientHint .hint-sub { font-size: 13px; color: #88ff88; opacity: 0.7; }
-  @keyframes rotateHint { 0%,100%{transform:rotate(0deg)} 50%{transform:rotate(90deg)} }
-  @media (orientation: portrait) and (max-width: 900px) {
-    #orientHint { display: flex !important; }
-  }
-  @media (orientation: landscape), (min-width: 901px) {
-    #orientHint { display: none !important; }
-  }
 </style>
 </head>
 <body>
-<div id="orientHint">
-  <div class="rotate-icon">📱</div>
-  <div class="hint-text">ROTATE YOUR DEVICE</div>
-  <div class="hint-sub">Landscape mode for best experience</div>
-</div>
-<canvas id="game" width="800" height="600"></canvas>
+<canvas id="game"></canvas>
 <script>
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-ctx.imageSmoothingEnabled = false;
 
-// ─── MOBILE DETECTION & SCALING ──────────────────────────────────────────────
+// ─── MOBILE DETECTION & DYNAMIC CANVAS ──────────────────────────────────────
 const isMobile = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+let GW = 800, GH = 600; // game width/height — set dynamically
 let scaleFactor = 1;
 let canvasOffsetX = 0, canvasOffsetY = 0;
 
 function resizeCanvas() {
   const W = window.innerWidth;
   const H = window.innerHeight;
-  const gameAspect = 800 / 600;
   const screenAspect = W / H;
-  let drawW, drawH;
-  if (screenAspect > gameAspect) {
-    drawH = H;
-    drawW = H * gameAspect;
+
+  // Dynamic game resolution: fill the entire screen
+  // Use a base dimension of ~600 for the smaller side
+  if (screenAspect >= 1) {
+    // Landscape or square
+    GH = 600;
+    GW = Math.round(600 * screenAspect);
+    GW = Math.max(GW, 700); // min width
   } else {
-    drawW = W;
-    drawH = W / gameAspect;
+    // Portrait — fill entire screen
+    GW = 500;
+    GH = Math.round(500 / screenAspect);
+    GH = Math.max(GH, 700); // min height
   }
-  canvas.style.width = drawW + 'px';
-  canvas.style.height = drawH + 'px';
-  scaleFactor = drawW / 800;
+
+  canvas.width = GW;
+  canvas.height = GH;
+  ctx.imageSmoothingEnabled = false;
+
+  // CSS: fill the entire viewport
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  scaleFactor = W / GW;
+
   const rect = canvas.getBoundingClientRect();
   canvasOffsetX = rect.left;
   canvasOffsetY = rect.top;
+
+  // Rebuild rain for new dimensions
+  rainDrops = buildRain();
 }
-resizeCanvas();
-window.addEventListener('resize', resizeCanvas);
-window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 150));
 
 function screenToGame(clientX, clientY) {
   return {
     x: (clientX - canvasOffsetX) / scaleFactor,
-    y: (clientY - canvasOffsetY) / scaleFactor
+    y: (clientY - canvasOffsetY) / (canvas.style.height.replace('px','')/GH)
   };
 }
 
-// ─── MOBILE PERFORMANCE ──────────────────────────────────────────────────────
-const RAIN_COUNT = isMobile ? 60 : 120;
+// ─── MOBILE PERFORMANCE ─────────────────────────────────────────────────────
+const RAIN_DENSITY = isMobile ? 0.008 : 0.015; // drops per pixel²
 const GLOW_SCALE = isMobile ? 0.5 : 1.0;
+
+// ─── ASSET LOADING ──────────────────────────────────────────────────────────
+const assets = {
+  mosquitoFrames: []
+};
+let assetsLoaded = 0;
+const ASSET_LIST = [
+  { key: 'mosquito_0',  src: 'mosquito_0.png',    type: 'mosquito', frame: 0 },
+  { key: 'mosquito_1',  src: 'mosquito_1.png',    type: 'mosquito', frame: 1 },
+  { key: 'mosquito_2',  src: 'mosquito_2.png',    type: 'mosquito', frame: 2 },
+  { key: 'player_idle',  src: 'player_idle.png' },
+  { key: 'player_shoot', src: 'player_shoot.png' },
+  { key: 'nepa',         src: 'powerup_nepa.png' },
+  { key: 'double',       src: 'powerup_double.png' }
+];
+const TOTAL_ASSETS = ASSET_LIST.length;
+
+ASSET_LIST.forEach(a => {
+  const img = new Image();
+  img.onload = () => {
+    if (a.type === 'mosquito') {
+      assets.mosquitoFrames[a.frame] = img;
+    } else {
+      assets[a.key] = img;
+    }
+    assetsLoaded++;
+  };
+  img.onerror = () => {
+    console.warn('Could not load asset:', a.src);
+    assetsLoaded++;
+  };
+  img.src = a.src;
+});
 
 // ─── STATE ───────────────────────────────────────────────────────────────────
 let state = 'title'; // title | playing | paused | gameover
@@ -122,7 +135,7 @@ let doubleShot = false, doubleTimer = 0;
 let lastTime = 0, waveTimerAcc = 0;
 
 // ─── ENTITIES ────────────────────────────────────────────────────────────────
-let player = { x: 400, y: 500, r: 15, angle: 0, shootCd: 0 };
+let player = { x: 400, y: 500, r: 15, angle: 0, shootCd: 0, shootAnim: 0 };
 let bullets = [], mosquitoes = [], particles = [], powerups = [], splats = [], floatTexts = [];
 let mouse = { x: 400, y: 400 };
 
@@ -139,25 +152,19 @@ const quotes = [
 ];
 
 // ─── RAIN ────────────────────────────────────────────────────────────────────
-let rainDrops = Array.from({length:RAIN_COUNT}, () => ({
-  x: Math.random()*800, y: Math.random()*600,
-  speed: 4+Math.random()*4, len: 10+Math.random()*15
-}));
+function buildRain() {
+  const count = Math.round(GW * GH * RAIN_DENSITY);
+  return Array.from({length:count}, () => ({
+    x: Math.random()*GW, y: Math.random()*GH,
+    speed: 4+Math.random()*4, len: 10+Math.random()*15
+  }));
+}
+let rainDrops = buildRain();
 
-// ─── NEON SIGNS (corner decorations) ─────────────────────────────────────────
-const neonTexts = [
-  {x:60, y:220, lines:['HUSTLE','NO DEY','SLEEP'], color:'#ff6600'},
-  {x:60, y:650, lines:['HUSTLE','NO DEY','SLEEP'], color:'#ff6600'},
-  {x:730, y:270, lines:['HUSTLE','NO DEY','SLEEP'], color:'#cc8800'},
-  {x:1350, y:650, lines:['BUKA','24/7'], color:'#cc8800'},
-];
-
-// ─── INPUT ────────────────────────────────────────────────────────────────────
 // ─── MOUSE INPUT ─────────────────────────────────────────────────────────────
 canvas.addEventListener('mousemove', e => {
   const g = screenToGame(e.clientX, e.clientY);
-  mouse.x = g.x;
-  mouse.y = g.y;
+  mouse.x = g.x; mouse.y = g.y;
 });
 canvas.addEventListener('click', e => {
   const g = screenToGame(e.clientX, e.clientY);
@@ -179,14 +186,13 @@ canvas.addEventListener('touchstart', e => {
   mouse.x = g.x; mouse.y = g.y;
 
   if (state === 'playing') {
-    // Check pause button first (top-right corner)
-    if (g.x > 720 && g.y < 80) {
+    // Pause button: top-right corner
+    if (g.x > GW - 80 && g.y < 80) {
       state = 'paused';
       return;
     }
     shoot(g.x, g.y);
     touchDown = true;
-    // Auto-fire while held
     clearInterval(autoFireInterval);
     autoFireInterval = setInterval(() => {
       if (state === 'playing' && touchDown) shoot(touchX, touchY);
@@ -217,18 +223,17 @@ canvas.addEventListener('touchcancel', e => {
   autoFireInterval = null;
 }, { passive: false });
 
-// ─── UNIFIED CLICK HANDLER ───────────────────────────────────────────────────
-// Enlarged hit areas for mobile-friendly buttons
+// ─── UNIFIED CLICK HANDLER ──────────────────────────────────────────────────
 function handleClick(cx, cy) {
+  const midX = GW/2, midY = GH/2;
   if (state === 'title') {
-    // Enlarged start button hit area
-    if (cx > 140 && cx < 660 && cy > 280 && cy < 430) startGame();
+    // Large hit area around center button
+    if (cx > midX-250 && cx < midX+250 && cy > midY-20 && cy < midY+100) startGame();
   } else if (state === 'gameover') {
-    // Enlarged restart button hit area
-    if (cx > 190 && cx < 610 && cy > 350 && cy < 480) startGame();
+    if (cx > midX-200 && cx < midX+200 && cy > midY+40 && cy < midY+140) startGame();
   } else if (state === 'paused') {
-    if (cx > 220 && cx < 580 && cy > 250 && cy < 370) state = 'playing';
-    if (cx > 220 && cx < 580 && cy > 330 && cy < 450) { state = 'title'; }
+    if (cx > midX-180 && cx < midX+180 && cy > midY-60 && cy < midY+20) state = 'playing';
+    if (cx > midX-180 && cx < midX+180 && cy > midY+20 && cy < midY+100) { state = 'title'; }
   } else if (state === 'playing') {
     shoot(cx, cy);
   }
@@ -242,11 +247,10 @@ function lerp(a,b,t){return a+(b-a)*t;}
 function spawnMosquito() {
   const edge = Math.floor(Math.random()*4);
   let x,y;
-  const W=800, H=600;
-  if(edge===0){x=rnd(0,W);y=-20;}
-  else if(edge===1){x=W+20;y=rnd(0,H);}
-  else if(edge===2){x=rnd(0,W);y=H+20;}
-  else{x=-20;y=rnd(0,H);}
+  if(edge===0){x=rnd(0,GW);y=-20;}
+  else if(edge===1){x=GW+20;y=rnd(0,GH);}
+  else if(edge===2){x=rnd(0,GW);y=GH+20;}
+  else{x=-20;y=rnd(0,GH);}
   const size = rnd(10,20);
   mosquitoes.push({
     x,y,size,
@@ -260,7 +264,7 @@ function spawnMosquito() {
 function spawnPowerup() {
   const type = Math.random()<0.6?'nepa':'double';
   powerups.push({
-    x:rnd(80,720), y:rnd(80,520),
+    x:rnd(80,GW-80), y:rnd(80,GH-80),
     type, pulse:0, life:300
   });
 }
@@ -268,8 +272,10 @@ function spawnPowerup() {
 function shoot(tx,ty) {
   if(player.shootCd>0) return;
   player.shootCd = nepaSlow ? 3 : 8;
+  player.shootAnim = 12; // trigger electrified swatting animation
   const dx = tx-player.x, dy = ty-player.y;
   const d = Math.hypot(dx,dy);
+  if(d < 1) return;
   const speed = 12;
   const bx = dx/d*speed, by = dy/d*speed;
   bullets.push({x:player.x,y:player.y,vx:bx,vy:by,life:60,trail:[]});
@@ -298,10 +304,9 @@ function takeDamage() {
 function startGame() {
   kills=0; hp=3; wave=1; waveTimer=30;
   bullets=[]; mosquitoes=[]; particles=[]; powerups=[]; splats=[]; floatTexts=[];
-  player={x:400,y:500,r:15,angle:0,shootCd:0};
+  player={x:GW/2,y:GH-100,r:15,angle:0,shootCd:0,shootAnim:0};
   nepaSlow=false; nepaTimer=0; doubleShot=false; doubleTimer=0;
   waveTimerAcc=0;
-  // spawn initial mosquitoes
   for(let i=0;i<3+wave*2;i++) spawnMosquito();
   state='playing';
 }
@@ -311,17 +316,16 @@ function gameOver() {
   state='gameover';
 }
 
-// ─── DRAW HELPERS ─────────────────────────────────────────────────────────────
+// ─── DRAW HELPERS ────────────────────────────────────────────────────────────
 function glow(color,blur=15){ctx.shadowColor=color;ctx.shadowBlur=blur*GLOW_SCALE;}
 function noGlow(){ctx.shadowBlur=0;}
 
 function drawBackground() {
-  // gradient bg
-  const grad = ctx.createLinearGradient(0,0,0,600);
+  const grad = ctx.createLinearGradient(0,0,0,GH);
   grad.addColorStop(0,'#001122');
   grad.addColorStop(1,'#003300');
   ctx.fillStyle=grad;
-  ctx.fillRect(0,0,800,600);
+  ctx.fillRect(0,0,GW,GH);
 
   // rain
   ctx.strokeStyle='rgba(100,180,255,0.18)';
@@ -332,42 +336,42 @@ function drawBackground() {
     ctx.lineTo(d.x-2,d.y+d.len);
     ctx.stroke();
     d.y+=d.speed;
-    if(d.y>620){d.y=-20;d.x=Math.random()*800;}
+    if(d.y>GH+20){d.y=-20;d.x=Math.random()*GW;}
   });
 
   // window frame
   ctx.strokeStyle='rgba(80,120,80,0.15)';
   ctx.lineWidth=4;
-  ctx.strokeRect(40,40,720,520);
+  ctx.strokeRect(40,40,GW-80,GH-80);
   ctx.strokeStyle='rgba(80,120,80,0.1)';
   ctx.lineWidth=2;
-  ctx.beginPath();ctx.moveTo(400,40);ctx.lineTo(400,560);ctx.stroke();
-  ctx.beginPath();ctx.moveTo(40,300);ctx.lineTo(760,300);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(GW/2,40);ctx.lineTo(GW/2,GH-40);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(40,GH/2);ctx.lineTo(GW-40,GH/2);ctx.stroke();
 
   // corner neon signs
   ctx.font='bold 18px "Courier New"';
   ctx.textAlign='center';
-  // left
+  // left top
   glow('#ff6600',10);
   ctx.fillStyle='rgba(255,100,0,0.15)';
   ctx.fillRect(10,180,120,160);
   ctx.strokeStyle='#ff6600';ctx.lineWidth=2;ctx.strokeRect(10,180,120,160);
   ctx.fillStyle='#ff8800';
   ['HUSTLE','NO DEY','SLEEP'].forEach((t,i)=>ctx.fillText(t,70,215+i*30));
-  // right
+  // right top
   glow('#cc8800',10);
   ctx.fillStyle='rgba(180,120,0,0.12)';
-  ctx.fillRect(660,180,125,160);
-  ctx.strokeStyle='#cc8800';ctx.strokeRect(660,180,125,160);
+  ctx.fillRect(GW-135,180,125,160);
+  ctx.strokeStyle='#cc8800';ctx.strokeRect(GW-135,180,125,160);
   ctx.fillStyle='#ddaa00';
-  ['HUSTLE','NO DEY','SLEEP'].forEach((t,i)=>ctx.fillText(t,722,215+i*30));
+  ['HUSTLE','NO DEY','SLEEP'].forEach((t,i)=>ctx.fillText(t,GW-72,215+i*30));
   // bottom right BUKA
   glow('#cc8800',10);
   ctx.fillStyle='rgba(180,120,0,0.12)';
-  ctx.fillRect(660,480,125,100);
-  ctx.strokeStyle='#cc8800';ctx.strokeRect(660,480,125,100);
+  ctx.fillRect(GW-135,GH-120,125,100);
+  ctx.strokeStyle='#cc8800';ctx.strokeRect(GW-135,GH-120,125,100);
   ctx.fillStyle='#ddaa00';
-  ['BUKA','24/7'].forEach((t,i)=>ctx.fillText(t,722,515+i*30));
+  ['BUKA','24/7'].forEach((t,i)=>ctx.fillText(t,GW-72,GH-85+i*30));
   noGlow();
 }
 
@@ -375,7 +379,6 @@ function drawSplats() {
   splats.forEach(s=>{
     ctx.save();
     ctx.globalAlpha=s.alpha*0.5;
-    // blob splat
     ctx.fillStyle='#00cc22';
     ctx.beginPath();
     ctx.ellipse(s.x,s.y,s.size,s.size*0.7,0,0,Math.PI*2);
@@ -392,54 +395,65 @@ function drawSplats() {
 
 function drawPlayer() {
   const px=player.x, py=player.y;
-  // glow ring
-  glow('#FFD700',20);
-  ctx.beginPath();
-  ctx.arc(px,py,player.r+3,0,Math.PI*2);
-  ctx.strokeStyle='rgba(255,215,0,0.4)';
-  ctx.lineWidth=3;
-  ctx.stroke();
-  // helmet body
-  ctx.fillStyle='#FFD700';
-  ctx.beginPath();
-  ctx.arc(px,py,player.r,0,Math.PI*2);
-  ctx.fill();
-  // helmet stripe
-  ctx.fillStyle='#cc0000';
-  ctx.fillRect(px-player.r,py-3,player.r*2,6);
-  ctx.fillStyle='#FFD700';
-  ctx.beginPath();
-  ctx.arc(px,py,player.r,0,Math.PI*2);
-  ctx.save();
-  ctx.clip();
-  ctx.fillStyle='#cc0000';
-  ctx.fillRect(px-player.r,py-3,player.r*2,6);
-  ctx.restore();
-
-  // swatter arm pointing at mouse
   const angle = Math.atan2(mouse.y-py,mouse.x-px);
-  ctx.save();
-  ctx.translate(px,py);
-  ctx.rotate(angle);
-  glow('#aaffaa',8);
-  ctx.strokeStyle='#88ff88';
-  ctx.lineWidth=3;
-  ctx.beginPath();
-  ctx.moveTo(player.r,0);
-  ctx.lineTo(player.r+30,0);
-  ctx.stroke();
-  // swatter head
-  ctx.strokeStyle='#00ff88';
-  ctx.lineWidth=2;
-  ctx.strokeRect(player.r+28,-10,14,20);
-  // grid
-  ctx.strokeStyle='rgba(0,255,100,0.5)';
-  ctx.lineWidth=1;
-  for(let i=1;i<3;i++){
-    ctx.beginPath();ctx.moveTo(player.r+28+i*14/3,-10);ctx.lineTo(player.r+28+i*14/3,10);ctx.stroke();
+  const isShooting = (player.shootAnim && player.shootAnim > 0) || (player.shootCd > 0 && touchDown);
+  const pImg = (isShooting && assets.player_shoot) ? assets.player_shoot : assets.player_idle;
+
+  if (pImg) {
+    // Draw image asset
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(angle + Math.PI/2); // rotate to face mouse / touch target
+    glow(isShooting ? '#00e5ff' : '#00ff88', isShooting ? 25 : 14);
+    const sz = player.r * 5.2;
+    ctx.drawImage(pImg, -sz/2, -sz/2, sz, sz);
+    noGlow();
+    ctx.restore();
+  } else {
+    // Fallback: draw procedurally
+    glow('#FFD700',20);
+    ctx.beginPath();
+    ctx.arc(px,py,player.r+3,0,Math.PI*2);
+    ctx.strokeStyle='rgba(255,215,0,0.4)';
+    ctx.lineWidth=3;
+    ctx.stroke();
+    ctx.fillStyle='#FFD700';
+    ctx.beginPath();
+    ctx.arc(px,py,player.r,0,Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle='#cc0000';
+    ctx.fillRect(px-player.r,py-3,player.r*2,6);
+    ctx.fillStyle='#FFD700';
+    ctx.beginPath();
+    ctx.arc(px,py,player.r,0,Math.PI*2);
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle='#cc0000';
+    ctx.fillRect(px-player.r,py-3,player.r*2,6);
+    ctx.restore();
+
+    // swatter arm
+    ctx.save();
+    ctx.translate(px,py);
+    ctx.rotate(angle);
+    glow('#aaffaa',8);
+    ctx.strokeStyle='#88ff88';
+    ctx.lineWidth=3;
+    ctx.beginPath();
+    ctx.moveTo(player.r,0);
+    ctx.lineTo(player.r+30,0);
+    ctx.stroke();
+    ctx.strokeStyle='#00ff88';
+    ctx.lineWidth=2;
+    ctx.strokeRect(player.r+28,-10,14,20);
+    ctx.strokeStyle='rgba(0,255,100,0.5)';
+    ctx.lineWidth=1;
+    for(let i=1;i<3;i++){
+      ctx.beginPath();ctx.moveTo(player.r+28+i*14/3,-10);ctx.lineTo(player.r+28+i*14/3,10);ctx.stroke();
+    }
+    ctx.restore();
+    noGlow();
   }
-  ctx.restore();
-  noGlow();
 }
 
 function drawMosquito(m) {
@@ -447,47 +461,63 @@ function drawMosquito(m) {
   m.wings+=0.25*m.wingDir;
   if(m.wings>0.5||m.wings<-0.5) m.wingDir*=-1;
 
-  ctx.save();
-  // buzz aura
-  glow('#003300',5);
-  // body
-  ctx.fillStyle='#111';
-  ctx.beginPath();
-  ctx.ellipse(x,y,s*0.5,s*0.3,0,0,Math.PI*2);
-  ctx.fill();
-  // head
-  ctx.beginPath();
-  ctx.arc(x+s*0.55,y,s*0.2,0,Math.PI*2);
-  ctx.fill();
-  // red eyes
-  glow('#ff0000',8);
-  ctx.fillStyle='#ff0000';
-  ctx.beginPath();
-  ctx.arc(x+s*0.62,y-s*0.08,s*0.07,0,Math.PI*2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(x+s*0.62,y+s*0.08,s*0.07,0,Math.PI*2);
-  ctx.fill();
-  noGlow();
-  // wings (flutter)
-  ctx.strokeStyle='rgba(200,230,200,0.6)';
-  ctx.lineWidth=1;
-  const wf = m.wings;
-  // top wings
-  ctx.beginPath();
-  ctx.ellipse(x,y-s*0.35+wf*s,s*0.6,s*0.25,wf,0,Math.PI*2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(x,y+s*0.35-wf*s,s*0.6,s*0.25,-wf,0,Math.PI*2);
-  ctx.stroke();
-  // stinger
-  ctx.strokeStyle='#555';
-  ctx.lineWidth=1;
-  ctx.beginPath();
-  ctx.moveTo(x-s*0.5,y);
-  ctx.lineTo(x-s*0.8,y+s*0.1);
-  ctx.stroke();
-  ctx.restore();
+  const hasFrames = assets.mosquitoFrames && assets.mosquitoFrames.length >= 3 && assets.mosquitoFrames[0] && assets.mosquitoFrames[1] && assets.mosquitoFrames[2];
+
+  if (hasFrames) {
+    // Multi-frame wing flapping animation: 0 (up) -> 1 (mid) -> 2 (down) -> 1 (mid)
+    ctx.save();
+    const flapRate = nepaSlow ? 110 : 55; // slower flutter when NEPA slow is active
+    const cycle = [0, 1, 2, 1];
+    const step = Math.floor((Date.now() + (m.buzzeTimer || 0) * 80) / flapRate) % 4;
+    const currentFrame = assets.mosquitoFrames[cycle[step]];
+
+    const moveAngle = Math.atan2(m.vy, m.vx);
+    ctx.translate(x, y);
+    ctx.rotate(moveAngle);
+
+    // Subtle vibration buzz jitter
+    const jx = (Math.random() - 0.5) * 1.5;
+    const jy = (Math.random() - 0.5) * 1.5;
+    const drawSize = s * 4.4;
+    ctx.drawImage(currentFrame, -drawSize/2 + jx, -drawSize/2 + jy, drawSize, drawSize);
+    ctx.restore();
+  } else {
+    // Fallback: procedural
+    ctx.save();
+    glow('#003300',5);
+    ctx.fillStyle='#111';
+    ctx.beginPath();
+    ctx.ellipse(x,y,s*0.5,s*0.3,0,0,Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x+s*0.55,y,s*0.2,0,Math.PI*2);
+    ctx.fill();
+    glow('#ff0000',8);
+    ctx.fillStyle='#ff0000';
+    ctx.beginPath();
+    ctx.arc(x+s*0.62,y-s*0.08,s*0.07,0,Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x+s*0.62,y+s*0.08,s*0.07,0,Math.PI*2);
+    ctx.fill();
+    noGlow();
+    ctx.strokeStyle='rgba(200,230,200,0.6)';
+    ctx.lineWidth=1;
+    const wf = m.wings;
+    ctx.beginPath();
+    ctx.ellipse(x,y-s*0.35+wf*s,s*0.6,s*0.25,wf,0,Math.PI*2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(x,y+s*0.35-wf*s,s*0.6,s*0.25,-wf,0,Math.PI*2);
+    ctx.stroke();
+    ctx.strokeStyle='#555';
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    ctx.moveTo(x-s*0.5,y);
+    ctx.lineTo(x-s*0.8,y+s*0.1);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // buzz lines
   ctx.strokeStyle='rgba(200,255,200,0.2)';
@@ -512,7 +542,6 @@ function drawMosquito(m) {
 
 function drawBullet(b) {
   glow('#ffffff',10);
-  // trail
   if(b.trail.length>1){
     ctx.strokeStyle='rgba(255,255,255,0.3)';
     ctx.lineWidth=2;
@@ -536,50 +565,53 @@ function drawPowerup(p) {
   ctx.save();
   ctx.translate(p.x,p.y);
   ctx.scale(gscale,gscale);
-  if(p.type==='nepa'){
-    // lightbulb
-    glow('#00ccff',20);
-    ctx.fillStyle='rgba(0,100,200,0.3)';
-    ctx.beginPath();
-    ctx.arc(0,0,22,0,Math.PI*2);
-    ctx.fill();
-    ctx.strokeStyle='#00ccff';
-    ctx.lineWidth=2;
-    ctx.stroke();
-    ctx.fillStyle='#00eeff';
-    ctx.font='bold 20px sans-serif';
+
+  const assetKey = p.type === 'nepa' ? 'nepa' : 'double';
+  const assetImg = assets[assetKey];
+
+  if (assetImg) {
+    // Draw image asset
+    const sz = 56;
+    glow(p.type==='nepa' ? '#00e5ff' : '#00ff66', 22);
+    ctx.drawImage(assetImg, -sz/2, -sz/2, sz, sz);
+    noGlow();
+    ctx.font='bold 9px "Courier New"';
+    ctx.fillStyle = p.type==='nepa' ? '#00ffff' : '#88ff88';
     ctx.textAlign='center';
     ctx.textBaseline='middle';
-    ctx.fillText('💡',0,0);
-    ctx.font='bold 8px "Courier New"';
-    ctx.fillStyle='#00ffff';
-    ctx.fillText('NEPA SLOW',0,28);
+    ctx.fillText(p.type==='nepa' ? 'NEPA SLOW' : '2X SHOT', 0, 36);
   } else {
-    glow('#aa00ff',20);
-    ctx.fillStyle='rgba(100,0,200,0.3)';
-    ctx.beginPath();
-    ctx.arc(0,0,22,0,Math.PI*2);
-    ctx.fill();
-    ctx.strokeStyle='#aa00ff';
-    ctx.lineWidth=2;
-    ctx.stroke();
-    ctx.fillStyle='#cc44ff';
-    ctx.font='bold 20px sans-serif';
-    ctx.textAlign='center';
-    ctx.textBaseline='middle';
-    ctx.fillText('⚡',0,0);
-    ctx.font='bold 8px "Courier New"';
-    ctx.fillStyle='#dd88ff';
-    ctx.fillText('2X SHOT',0,28);
+    // Fallback: procedural
+    if(p.type==='nepa'){
+      glow('#00ccff',20);
+      ctx.fillStyle='rgba(0,100,200,0.3)';
+      ctx.beginPath();ctx.arc(0,0,22,0,Math.PI*2);ctx.fill();
+      ctx.strokeStyle='#00ccff';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='#00eeff';
+      ctx.font='bold 20px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.fillText('💡',0,0);
+      ctx.font='bold 8px "Courier New"';ctx.fillStyle='#00ffff';ctx.fillText('NEPA SLOW',0,28);
+    } else {
+      glow('#aa00ff',20);
+      ctx.fillStyle='rgba(100,0,200,0.3)';
+      ctx.beginPath();ctx.arc(0,0,22,0,Math.PI*2);ctx.fill();
+      ctx.strokeStyle='#aa00ff';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='#cc44ff';
+      ctx.font='bold 20px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.fillText('⚡',0,0);
+      ctx.font='bold 8px "Courier New"';ctx.fillStyle='#dd88ff';ctx.fillText('2X SHOT',0,28);
+    }
   }
+
   noGlow();
   ctx.restore();
 }
 
 function drawHUD() {
-  const fs = isMobile ? 1.25 : 1; // font scale for mobile
+  const fs = isMobile ? 1.3 : 1;
+  const midX = GW/2;
 
-  // kills
+  // kills — top left
   glow('#00ff00',12);
   ctx.font=`bold ${Math.round(28*fs)}px "Courier New"`;
   ctx.fillStyle='#00ff88';
@@ -587,9 +619,9 @@ function drawHUD() {
   ctx.textBaseline='top';
   ctx.fillText(`KILLS: ${kills}`,20,20);
 
-  // wave (shifted left on mobile to make room for pause btn)
+  // wave — top right (leave room for pause btn on mobile)
   ctx.textAlign='right';
-  ctx.fillText(`WAVE: ${wave}`, isMobile ? 700 : 780, 20);
+  ctx.fillText(`WAVE: ${wave}`, isMobile ? GW-90 : GW-20, 20);
   noGlow();
 
   // Mobile pause button (top-right)
@@ -599,22 +631,22 @@ function drawHUD() {
     ctx.strokeStyle = '#ffff00';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.roundRect(740, 10, 50, 50, 10);
+    ctx.roundRect(GW-60, 10, 50, 50, 10);
     ctx.fill(); ctx.stroke();
     ctx.fillStyle = '#ffff00';
-    ctx.fillRect(754, 22, 8, 26);
-    ctx.fillRect(768, 22, 8, 26);
+    ctx.fillRect(GW-46, 22, 8, 26);
+    ctx.fillRect(GW-32, 22, 8, 26);
     noGlow();
   }
 
   // wave timer circle
-  const timerX = isMobile ? 660 : 710, timerY=100, timerR=32;
+  const timerX = isMobile ? GW-90 : GW-90, timerY=90, timerR=28;
   ctx.strokeStyle='rgba(0,80,0,0.5)';
-  ctx.lineWidth=5;
+  ctx.lineWidth=4;
   ctx.beginPath();ctx.arc(timerX,timerY,timerR,0,Math.PI*2);ctx.stroke();
   glow('#00ff00',15);
   ctx.strokeStyle='#00ff44';
-  ctx.lineWidth=5;
+  ctx.lineWidth=4;
   const frac=Math.max(0,Math.min(1,waveTimer/30));
   if(frac>0.01){
     ctx.beginPath();
@@ -623,16 +655,17 @@ function drawHUD() {
   }
   noGlow();
   ctx.fillStyle='#ffffff';
-  ctx.font=`bold ${Math.round(18*fs)}px "Courier New"`;
+  ctx.font=`bold ${Math.round(16*fs)}px "Courier New"`;
   ctx.textAlign='center';
   ctx.textBaseline='middle';
   ctx.fillText(`${Math.ceil(waveTimer)}s`,timerX,timerY);
-  ctx.font=`bold ${Math.round(12*fs)}px "Courier New"`;
+  ctx.font=`bold ${Math.round(10*fs)}px "Courier New"`;
   ctx.fillStyle='#aaffaa';
-  ctx.fillText('NEXT',timerX,timerY-48);
+  ctx.fillText('NEXT',timerX,timerY-40);
 
-  // HP hearts top center
-  const hpBox = {x:270,y:15,w:260,h:60};
+  // HP hearts — top center
+  const hpW = Math.min(260, GW-200);
+  const hpBox = {x:midX-hpW/2, y:15, w:hpW, h:55};
   ctx.fillStyle='rgba(0,40,0,0.6)';
   ctx.strokeStyle='#00ff00';
   glow('#00ff00',15);
@@ -642,24 +675,25 @@ function drawHUD() {
   ctx.fill();ctx.stroke();
   noGlow();
   for(let i=0;i<3;i++){
-    const hx=hpBox.x+40+i*80, hy=hpBox.y+30;
+    const hx=hpBox.x+hpW/6+i*(hpW/3), hy=hpBox.y+28;
     const filled = i<hp;
     ctx.font='28px sans-serif';
     ctx.textAlign='center';
     ctx.textBaseline='middle';
     if(filled){glow('#ff0000',10);}
     ctx.fillStyle = filled ? '#00ff00' : 'rgba(200,0,0,0.25)';
-    drawHeart(hx,hy,15,filled);
+    drawHeart(hx,hy,13,filled);
   }
   noGlow();
 
-  // powerup indicators
+  // powerup indicators — bottom left
+  const bottomY = GH - 20;
   if(nepaSlow){
     glow('#00ccff',10);
     ctx.font=`bold ${Math.round(13*fs)}px "Courier New"`;
     ctx.fillStyle='#00eeff';
     ctx.textAlign='left';
-    ctx.fillText(`💡 NEPA SLOW: ${Math.ceil(nepaTimer/60)}s`,20,580);
+    ctx.fillText(`💡 NEPA SLOW: ${Math.ceil(nepaTimer/60)}s`,20,bottomY);
     noGlow();
   }
   if(doubleShot){
@@ -667,16 +701,7 @@ function drawHUD() {
     ctx.font=`bold ${Math.round(13*fs)}px "Courier New"`;
     ctx.fillStyle='#cc44ff';
     ctx.textAlign='left';
-    ctx.fillText(`⚡ 2X SHOT: ${Math.ceil(doubleTimer/60)}s`,20,nepaSlow?560:580);
-    noGlow();
-  }
-  // NEPA FLICKER text if active
-  if(nepaSlow){
-    glow('#00aaff',20);
-    ctx.font=`bold ${Math.round(22*fs)}px Orbitron, "Courier New"`;
-    ctx.fillStyle='#00ccff';
-    ctx.textAlign='left';
-    ctx.fillText('NEPA FLICKER',155,215);
+    ctx.fillText(`⚡ 2X SHOT: ${Math.ceil(doubleTimer/60)}s`,20,nepaSlow?bottomY-20:bottomY);
     noGlow();
   }
 }
@@ -716,112 +741,123 @@ function drawFloatTexts() {
 // ─── SCREENS ──────────────────────────────────────────────────────────────────
 function drawTitle(){
   drawBackground();
-  // Big title
+  const midX = GW/2, midY = GH/2;
+
   ctx.textAlign='center';
   ctx.textBaseline='middle';
   glow('#00ff00',30);
-  ctx.font='bold 56px Orbitron, "Courier New"';
+  // Scale title font for narrower screens
+  const titleSize = Math.min(56, GW * 0.1);
+  ctx.font=`bold ${titleSize}px Orbitron, "Courier New"`;
   ctx.fillStyle='#00ff88';
-  ctx.fillText('MOSQUITO',400,140);
-  ctx.fillText('BLASTER',400,210);
+  ctx.fillText('MOSQUITO',midX,midY-160);
+  ctx.fillText('BLASTER',midX,midY-90);
   noGlow();
-  ctx.font='bold 20px "Courier New"';
+  ctx.font=`bold ${Math.min(20, GW*0.04)}px "Courier New"`;
   ctx.fillStyle='#88ff88';
-  ctx.fillText('Naija Malaria Slayer 🚀',400,265);
+  ctx.fillText('Naija Malaria Slayer 🚀',midX,midY-40);
 
   // highscore
-  ctx.font='bold 16px "Courier New"';
+  ctx.font=`bold ${Math.min(16, GW*0.032)}px "Courier New"`;
   ctx.fillStyle='#ffdd00';
   glow('#ffdd00',10);
-  ctx.fillText(`🏆 BEST: ${highscore} KILLS`,400,305);
+  ctx.fillText(`🏆 BEST: ${highscore} KILLS`,midX,midY);
   noGlow();
 
-  // Play button — enlarged hit area for mobile
+  // Play button
   const pulse = Math.sin(Date.now()*0.004)*3;
+  const btnW = Math.min(400, GW-80);
   glow('#00ff00',20);
   ctx.fillStyle='rgba(0,150,0,0.8)';
   ctx.strokeStyle='#00ff44';
   ctx.lineWidth=3;
   ctx.beginPath();
-  ctx.roundRect(200,320+pulse,400,75,12);
+  ctx.roundRect(midX-btnW/2, midY+30+pulse, btnW, 70, 12);
   ctx.fill();ctx.stroke();
-  ctx.font='bold 28px Orbitron, "Courier New"';
+  ctx.font=`bold ${Math.min(28, GW*0.055)}px Orbitron, "Courier New"`;
   ctx.fillStyle='#ffffff';
-  ctx.fillText("START BLASTIN'",400,360+pulse);
+  ctx.fillText("START BLASTIN'",midX,midY+67+pulse);
   noGlow();
 
-  ctx.font='12px "Courier New"';
+  ctx.font=`${Math.min(12, GW*0.024)}px "Courier New"`;
   ctx.fillStyle='rgba(150,255,150,0.6)';
-  ctx.fillText(isMobile ? 'Tap to shoot | Hold to auto-fire | Collect powerups!' : 'Click to shoot | ESC to pause | Collect powerups!',400,450);
+  ctx.fillText(isMobile ? 'Tap to shoot | Hold to auto-fire' : 'Click to shoot | ESC to pause',midX,midY+140);
+  ctx.fillText('Collect powerups!',midX,midY+160);
   ctx.fillStyle='rgba(100,200,100,0.4)';
-  ctx.fillText('@akcodex1',400,490);
+  ctx.fillText('@akcodex1',midX,midY+200);
 }
 
 function drawGameOver(){
-  // dim overlay
   ctx.fillStyle='rgba(0,0,0,0.75)';
-  ctx.fillRect(0,0,800,600);
+  ctx.fillRect(0,0,GW,GH);
+  const midX = GW/2, midY = GH/2;
+
   ctx.textAlign='center';
   ctx.textBaseline='middle';
   glow('#ff0000',30);
-  ctx.font='bold 52px Orbitron, "Courier New"';
+  const titleSize = Math.min(52, GW*0.1);
+  ctx.font=`bold ${titleSize}px Orbitron, "Courier New"`;
   ctx.fillStyle='#ff3333';
-  ctx.fillText('MALARIA',400,170);
-  ctx.fillText('GOT YOU!',400,240);
+  ctx.fillText('MALARIA',midX,midY-130);
+  ctx.fillText('GOT YOU!',midX,midY-60);
   noGlow();
-  ctx.font='bold 28px "Courier New"';
+  ctx.font=`bold ${Math.min(28, GW*0.055)}px "Courier New"`;
   ctx.fillStyle='#00ff88';
   glow('#00ff88',10);
-  ctx.fillText(`KILLS: ${kills}`,400,310);
+  ctx.fillText(`KILLS: ${kills}`,midX,midY+10);
   noGlow();
   if(kills>=highscore && kills>0){
     glow('#ffdd00',15);
-    ctx.font='bold 20px "Courier New"';
+    ctx.font=`bold ${Math.min(20, GW*0.04)}px "Courier New"`;
     ctx.fillStyle='#ffdd00';
-    ctx.fillText('🏆 NEW HIGHSCORE! 🏆',400,355);
+    ctx.fillText('🏆 NEW HIGHSCORE! 🏆',midX,midY+50);
     noGlow();
   } else {
-    ctx.font='16px "Courier New"';
+    ctx.font=`${Math.min(16, GW*0.032)}px "Courier New"`;
     ctx.fillStyle='#aaaaaa';
-    ctx.fillText(`BEST: ${highscore}`,400,355);
+    ctx.fillText(`BEST: ${highscore}`,midX,midY+50);
   }
   // restart button
+  const btnW = Math.min(300, GW-80);
   glow('#00ff00',15);
   ctx.fillStyle='rgba(0,120,0,0.85)';
   ctx.strokeStyle='#00ff44';
   ctx.lineWidth=3;
   ctx.beginPath();
-  ctx.roundRect(250,380,300,65,12);
+  ctx.roundRect(midX-btnW/2, midY+80, btnW, 65, 12);
   ctx.fill();ctx.stroke();
-  ctx.font='bold 24px Orbitron, "Courier New"';
+  ctx.font=`bold ${Math.min(24, GW*0.048)}px Orbitron, "Courier New"`;
   ctx.fillStyle='#ffffff';
-  ctx.fillText('TRY AGAIN',400,415);
+  ctx.fillText('TRY AGAIN',midX,midY+112);
   noGlow();
-  ctx.font='14px "Courier New"';
+  ctx.font=`${Math.min(14, GW*0.028)}px "Courier New"`;
   ctx.fillStyle='rgba(100,255,100,0.5)';
-  ctx.fillText('@akcodex1',400,510);
+  ctx.fillText('@akcodex1',midX,midY+190);
 }
 
 function drawPause(){
   ctx.fillStyle='rgba(0,0,0,0.65)';
-  ctx.fillRect(0,0,800,600);
+  ctx.fillRect(0,0,GW,GH);
+  const midX = GW/2, midY = GH/2;
+
   ctx.textAlign='center';
   ctx.textBaseline='middle';
   glow('#ffff00',20);
-  ctx.font='bold 50px Orbitron, "Courier New"';
+  ctx.font=`bold ${Math.min(50, GW*0.1)}px Orbitron, "Courier New"`;
   ctx.fillStyle='#ffff00';
-  ctx.fillText('PAUSED',400,220);
+  ctx.fillText('PAUSED',midX,midY-80);
   noGlow();
-  // Resume — wider buttons for mobile
-  const btnX = isMobile ? 220 : 280, btnW = isMobile ? 360 : 240;
+
+  const btnW = Math.min(300, GW-80);
+  // Resume
   ctx.fillStyle='rgba(0,100,0,0.8)';ctx.strokeStyle='#00ff44';ctx.lineWidth=2;
   glow('#00ff00',10);
-  ctx.beginPath();ctx.roundRect(btnX,280,btnW,55,10);ctx.fill();ctx.stroke();
-  ctx.font='bold 20px "Courier New"';ctx.fillStyle='#fff';ctx.fillText('RESUME',400,308);
+  ctx.beginPath();ctx.roundRect(midX-btnW/2,midY-30,btnW,55,10);ctx.fill();ctx.stroke();
+  ctx.font=`bold ${Math.min(20, GW*0.04)}px "Courier New"`;ctx.fillStyle='#fff';ctx.fillText('RESUME',midX,midY-2);
   // Quit
   ctx.fillStyle='rgba(100,0,0,0.8)';ctx.strokeStyle='#ff4444';
-  ctx.beginPath();ctx.roundRect(btnX,360,btnW,55,10);ctx.fill();ctx.stroke();
-  ctx.fillStyle='#ffaaaa';ctx.fillText('QUIT TO MENU',400,388);
+  ctx.beginPath();ctx.roundRect(midX-btnW/2,midY+50,btnW,55,10);ctx.fill();ctx.stroke();
+  ctx.fillStyle='#ffaaaa';ctx.fillText('QUIT TO MENU',midX,midY+78);
   noGlow();
 }
 
@@ -829,11 +865,10 @@ function drawPause(){
 function update(dt) {
   if(state!=='playing') return;
 
-  // shake
   if(shakeFrames>0) shakeFrames--;
 
-  // timers
   if(player.shootCd>0) player.shootCd--;
+  if(player.shootAnim>0) player.shootAnim--;
   if(nepaSlow){nepaTimer-=dt;if(nepaTimer<=0)nepaSlow=false;}
   if(doubleShot){doubleTimer-=dt;if(doubleTimer<=0)doubleShot=false;}
 
@@ -845,10 +880,9 @@ function update(dt) {
     if(waveTimer<=0){
       wave++;
       waveTimer=30;
-      // spawn more mosquitoes
       for(let i=0;i<3+wave*2;i++) spawnMosquito();
       if(Math.random()<0.5) spawnPowerup();
-      floatTexts.push({text:`WAVE ${wave}!`,x:400,y:300,life:90,size:30});
+      floatTexts.push({text:`WAVE ${wave}!`,x:GW/2,y:GH/2,life:90,size:30});
     }
   }
 
@@ -856,7 +890,6 @@ function update(dt) {
 
   // update mosquitoes
   mosquitoes.forEach(m=>{
-    // home in on player weakly
     const dx=player.x-m.x, dy=player.y-m.y;
     const d=Math.hypot(dx,dy);
     m.vx = lerp(m.vx, dx/d*1.2*slowFactor, 0.03);
@@ -864,7 +897,6 @@ function update(dt) {
     m.x+=m.vx;
     m.y+=m.vy;
 
-    // quote triggers
     m.buzzeTimer--;
     if(m.buzzeTimer<=0) {
       m.quote=quotes[Math.floor(Math.random()*quotes.length)];
@@ -873,7 +905,6 @@ function update(dt) {
     }
     if(m.quoteTimer>0) m.quoteTimer--;
 
-    // hit player
     if(dist(m,player)<player.r+m.size*0.5) {
       takeDamage();
       splats.push({x:m.x,y:m.y,size:25,alpha:0.6});
@@ -882,7 +913,6 @@ function update(dt) {
   });
   mosquitoes=mosquitoes.filter(m=>m.hp>0);
 
-  // always keep some mosquitoes
   while(mosquitoes.length < 3+wave*2) spawnMosquito();
 
   // bullets
@@ -890,7 +920,6 @@ function update(dt) {
     b.trail.push({x:b.x,y:b.y});
     if(b.trail.length>8) b.trail.shift();
     b.x+=b.vx;b.y+=b.vy;b.life--;
-    // hit mosquito
     mosquitoes.forEach(m=>{
       if(dist(b,m)<m.size*0.7+4){
         m.hp--;b.life=0;kills++;
@@ -899,7 +928,7 @@ function update(dt) {
       }
     });
   });
-  bullets=bullets.filter(b=>b.life>0&&b.x>-10&&b.x<810&&b.y>-10&&b.y<610);
+  bullets=bullets.filter(b=>b.life>0&&b.x>-10&&b.x<GW+10&&b.y>-10&&b.y<GH+10);
 
   // particles
   particles.forEach(p=>{
@@ -932,7 +961,6 @@ function draw() {
     drawBackground();
     drawSplats();
 
-    // particles
     particles.forEach(p=>{
       ctx.save();
       ctx.globalAlpha=p.life/p.maxLife;
@@ -960,7 +988,11 @@ function draw() {
   ctx.restore();
 }
 
-// ─── LOOP ─────────────────────────────────────────────────────────────────────
+// ─── INIT & LOOP ──────────────────────────────────────────────────────────────
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 150));
+
 function loop(ts) {
   const dt = Math.min(ts-lastTime, 50);
   lastTime=ts;
